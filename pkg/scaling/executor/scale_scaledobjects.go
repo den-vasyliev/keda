@@ -23,9 +23,14 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	appsv1 "k8s.io/api/apps/v1"
 	autoscalingv1 "k8s.io/api/autoscaling/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kedav1alpha1 "github.com/kedacore/keda/v2/apis/keda/v1alpha1"
 	"github.com/kedacore/keda/v2/pkg/eventreason"
@@ -34,16 +39,22 @@ import (
 )
 
 func (e *scaleExecutor) RequestScale(ctx context.Context, scaledObject *kedav1alpha1.ScaledObject, isActive bool, isError bool, options *ScaleExecutorOptions) {
+	fanout := scaledObject.Spec.ScaleTargetRef != nil && scaledObject.Spec.ScaleTargetRef.LabelSelector != nil &&
+		(len(scaledObject.Spec.ScaleTargetRef.LabelSelector.MatchLabels) > 0 || len(scaledObject.Spec.ScaleTargetRef.LabelSelector.MatchExpressions) > 0)
+
 	logger := e.logger.WithValues("scaledobject.Name", scaledObject.Name,
 		"scaledObject.Namespace", scaledObject.Namespace,
 		"scaleTarget.Name", scaledObject.Spec.ScaleTargetRef.Name)
 	var currentScale *autoscalingv1.Scale
 	var currentReplicas int32
-	// Get the current replica count
-	currentReplicas, err := resolver.GetCurrentReplicas(ctx, e.client, e.scaleClient, scaledObject)
-	if err != nil {
-		logger.Error(err, "Error getting information on the current Scale")
-		return
+	var err error
+	if !fanout {
+		// Get the current replica count for single target
+		currentReplicas, err = resolver.GetCurrentReplicas(ctx, e.client, e.scaleClient, scaledObject)
+		if err != nil {
+			logger.Error(err, "Error getting information on the current Scale")
+			return
+		}
 	}
 	// if the ScaledObject's triggers aren't in the error state,
 	// but ScaledObject.Status.ReadyCondition is set not set to 'true' -> set it back to 'true'
@@ -67,28 +78,52 @@ func (e *scaleExecutor) RequestScale(ctx context.Context, scaledObject *kedav1al
 	}
 	status := scaledObject.Status.DeepCopy()
 	if pausedCount != nil {
-		// Scale the target to the paused replica count
-		if *pausedCount != currentReplicas {
-			_, err := e.updateScaleOnScaleTarget(ctx, scaledObject, currentScale, *pausedCount)
+		if fanout {
+			targets, err := e.listFanoutTargets(ctx, scaledObject)
 			if err != nil {
-				logger.Error(err, "error scaling target to paused replicas count", "paused replicas", *pausedCount)
-				if err := e.setReadyCondition(ctx, logger, scaledObject, metav1.ConditionUnknown,
-					kedav1alpha1.ScaledObjectConditionReadySuccessReason, kedav1alpha1.ScaledObjectConditionReadySuccessMessage); err != nil {
-					logger.Error(err, "error setting ready condition")
+				logger.Error(err, "error listing fan-out targets")
+				return
+			}
+			for _, tn := range targets {
+				tLogger := logger.WithValues("target", tn)
+				cur, _ := e.getTargetCurrentReplicas(ctx, scaledObject, tn)
+				if *pausedCount != cur {
+					if _, err := e.updateScaleForTarget(ctx, scaledObject, nil, tn, *pausedCount); err != nil {
+						tLogger.Error(err, "error scaling target to paused replicas count")
+						continue
+					}
 				}
-				return
 			}
-		}
-		if *pausedCount != currentReplicas || status.PausedReplicaCount == nil {
 			status.PausedReplicaCount = pausedCount
-			err = kedastatus.UpdateScaledObjectStatus(ctx, e.client, logger, scaledObject, status)
-			if err != nil {
+			if err := kedastatus.UpdateScaledObjectStatus(ctx, e.client, logger, scaledObject, status); err != nil {
 				logger.Error(err, "error updating status paused replica count")
-				return
 			}
-			logger.Info("Successfully scaled target to paused replicas count", "paused replicas", *pausedCount)
+			logger.Info("Successfully scaled fan-out targets to paused replicas count", "paused replicas", *pausedCount)
+			return
+		} else {
+			// Scale the single target
+			if *pausedCount != currentReplicas {
+				_, err := e.updateScaleOnScaleTarget(ctx, scaledObject, currentScale, *pausedCount)
+				if err != nil {
+					logger.Error(err, "error scaling target to paused replicas count", "paused replicas", *pausedCount)
+					if err := e.setReadyCondition(ctx, logger, scaledObject, metav1.ConditionUnknown,
+						kedav1alpha1.ScaledObjectConditionReadySuccessReason, kedav1alpha1.ScaledObjectConditionReadySuccessMessage); err != nil {
+						logger.Error(err, "error setting ready condition")
+					}
+					return
+				}
+			}
+			if *pausedCount != currentReplicas || status.PausedReplicaCount == nil {
+				status.PausedReplicaCount = pausedCount
+				err = kedastatus.UpdateScaledObjectStatus(ctx, e.client, logger, scaledObject, status)
+				if err != nil {
+					logger.Error(err, "error updating status paused replica count")
+					return
+				}
+				logger.Info("Successfully scaled target to paused replicas count", "paused replicas", *pausedCount)
+			}
+			return
 		}
-		return
 	}
 
 	// if scaledObject.Spec.MinReplicaCount is not set, then set the default value (0)
@@ -99,18 +134,44 @@ func (e *scaleExecutor) RequestScale(ctx context.Context, scaledObject *kedav1al
 
 	if isActive {
 		switch {
-		case scaledObject.Spec.IdleReplicaCount != nil && currentReplicas < minReplicas,
+		case !fanout && scaledObject.Spec.IdleReplicaCount != nil && currentReplicas < minReplicas,
 			// triggers are active, Idle Replicas mode is enabled
 			// AND
 			// replica count is less than minimum replica count
 
-			currentReplicas == 0:
+			!fanout && currentReplicas == 0:
 			// triggers are active
 			// AND
 			// replica count is equal to 0
 
 			// Scale the ScaleTarget up
 			e.scaleFromZeroOrIdle(ctx, logger, scaledObject, currentScale, options.ActiveTriggers)
+		case fanout:
+			// Fan-out: scale each target up if needed
+			targets, err := e.listFanoutTargets(ctx, scaledObject)
+			if err != nil {
+				logger.Error(err, "error listing fan-out targets")
+				return
+			}
+			for _, tn := range targets {
+				tLogger := logger.WithValues("target", tn)
+				// compute per-target min and current
+				cur, _ := e.getTargetCurrentReplicas(ctx, scaledObject, tn)
+				// decide to scale from zero/idle
+				if (scaledObject.Spec.IdleReplicaCount != nil && cur < minReplicas) || cur == 0 {
+					var replicas int32
+					if scaledObject.Spec.MinReplicaCount != nil && *scaledObject.Spec.MinReplicaCount > 0 {
+						replicas = *scaledObject.Spec.MinReplicaCount
+					} else {
+						replicas = 1
+					}
+					if _, err := e.updateScaleForTarget(ctx, scaledObject, nil, tn, replicas); err != nil {
+						tLogger.Error(err, "error scaling up target")
+						continue
+					}
+					tLogger.Info("Scaled up target", "to", replicas)
+				}
+			}
 		case isError:
 			// some triggers are active, but some responded with error
 
@@ -155,19 +216,19 @@ func (e *scaleExecutor) RequestScale(ctx context.Context, scaledObject *kedav1al
 					logger.Error(err, "error setting ready condition")
 				}
 			}
-		case scaledObject.Spec.IdleReplicaCount != nil && currentReplicas > *scaledObject.Spec.IdleReplicaCount,
+		case !fanout && scaledObject.Spec.IdleReplicaCount != nil && currentReplicas > *scaledObject.Spec.IdleReplicaCount,
 			// there are no active triggers, Idle Replicas mode is enabled
 			// AND
 			// current replicas count is greater than Idle Replicas count
 
-			currentReplicas > 0 && minReplicas == 0:
+			!fanout && currentReplicas > 0 && minReplicas == 0:
 			// there are no active triggers, but the ScaleTarget has replicas
 			// AND
 			// there is no minimum configured or minimum is set to ZERO
 
 			// Try to scale the deployment down, HPA will handle other scale in operations
 			e.scaleToZeroOrIdle(ctx, logger, scaledObject, currentScale)
-		case currentReplicas < minReplicas && scaledObject.Spec.IdleReplicaCount == nil:
+		case !fanout && currentReplicas < minReplicas && scaledObject.Spec.IdleReplicaCount == nil:
 			// there are no active triggers
 			// AND
 			// ScaleTarget replicas count is less than minimum replica count specified in ScaledObject
@@ -180,6 +241,31 @@ func (e *scaleExecutor) RequestScale(ctx context.Context, scaledObject *kedav1al
 				logger.Info("Successfully set ScaleTarget replicas count to ScaledObject minReplicaCount",
 					"Original Replicas Count", currentReplicas,
 					"New Replicas Count", *scaledObject.Spec.MinReplicaCount)
+			}
+		case fanout:
+			// Fan-out: apply scale-to-zero/idle or min per target
+			targets, err := e.listFanoutTargets(ctx, scaledObject)
+			if err != nil {
+				logger.Error(err, "error listing fan-out targets")
+				return
+			}
+			for _, tn := range targets {
+				tLogger := logger.WithValues("target", tn)
+				cur, _ := e.getTargetCurrentReplicas(ctx, scaledObject, tn)
+				if (scaledObject.Spec.IdleReplicaCount != nil && cur > *scaledObject.Spec.IdleReplicaCount) || (cur > 0 && minReplicas == 0) {
+					_, to := getIdleOrMinimumReplicaCount(scaledObject)
+					if _, err := e.updateScaleForTarget(ctx, scaledObject, nil, tn, to); err != nil {
+						tLogger.Error(err, "error scaling down target")
+					}
+				} else if cur < minReplicas && scaledObject.Spec.IdleReplicaCount == nil {
+					if scaledObject.Spec.MinReplicaCount != nil {
+						if _, err := e.updateScaleForTarget(ctx, scaledObject, nil, tn, *scaledObject.Spec.MinReplicaCount); err != nil {
+							tLogger.Error(err, "error enforcing min replicas on target")
+						}
+					}
+				} else {
+					tLogger.V(1).Info("ScaleTarget no change")
+				}
 			}
 		default:
 			// there are no active triggers
@@ -315,6 +401,107 @@ func (e *scaleExecutor) updateScaleOnScaleTarget(ctx context.Context, scaledObje
 
 	_, err := e.scaleClient.Scales(scaledObject.Namespace).Update(ctx, scaledObject.Status.ScaleTargetGVKR.GroupResource(), scale, metav1.UpdateOptions{})
 	return currentReplicas, err
+}
+
+// listFanoutTargets lists matched target names for fan-out based on ScaleTargetRef.LabelSelector
+func (e *scaleExecutor) listFanoutTargets(ctx context.Context, scaledObject *kedav1alpha1.ScaledObject) ([]string, error) {
+	st := scaledObject.Spec.ScaleTargetRef
+	sel := labels.Everything()
+	if st.LabelSelector != nil {
+		s, err := metav1.LabelSelectorAsSelector(st.LabelSelector)
+		if err != nil {
+			return nil, err
+		}
+		sel = s
+	}
+	limit := int32(100)
+	if st.MaxFanout != nil && *st.MaxFanout > 0 {
+		limit = *st.MaxFanout
+	}
+	gvkr := scaledObject.Status.ScaleTargetGVKR
+	names := make([]string, 0)
+	switch gvkr.Group + "/" + gvkr.Kind {
+	case "apps/Deployment":
+		list := &appsv1.DeploymentList{}
+		if err := e.client.List(ctx, list, &client.ListOptions{Namespace: scaledObject.Namespace, LabelSelector: sel}); err != nil {
+			return nil, err
+		}
+		for _, item := range list.Items {
+			names = append(names, item.Name)
+			if int32(len(names)) >= limit {
+				break
+			}
+		}
+	case "apps/StatefulSet":
+		list := &appsv1.StatefulSetList{}
+		if err := e.client.List(ctx, list, &client.ListOptions{Namespace: scaledObject.Namespace, LabelSelector: sel}); err != nil {
+			return nil, err
+		}
+		for _, item := range list.Items {
+			names = append(names, item.Name)
+			if int32(len(names)) >= limit {
+				break
+			}
+		}
+	default:
+		ul := &unstructured.UnstructuredList{}
+		ul.SetGroupVersionKind(schema.GroupVersionKind{Group: gvkr.Group, Version: gvkr.Version, Kind: gvkr.Kind + "List"})
+		if err := e.client.List(ctx, ul, &client.ListOptions{Namespace: scaledObject.Namespace, LabelSelector: sel}); err != nil {
+			return nil, err
+		}
+		for _, item := range ul.Items {
+			names = append(names, item.GetName())
+			if int32(len(names)) >= limit {
+				break
+			}
+		}
+	}
+	return names, nil
+}
+
+func (e *scaleExecutor) getTargetCurrentReplicas(ctx context.Context, scaledObject *kedav1alpha1.ScaledObject, targetName string) (int32, error) {
+	gvkr := scaledObject.Status.ScaleTargetGVKR
+	switch {
+	case gvkr.Group == "apps" && gvkr.Kind == "Deployment":
+		dep := &appsv1.Deployment{}
+		if err := e.client.Get(ctx, client.ObjectKey{Namespace: scaledObject.Namespace, Name: targetName}, dep); err != nil {
+			return 0, err
+		}
+		if dep.Spec.Replicas == nil {
+			return 0, nil
+		}
+		return *dep.Spec.Replicas, nil
+	case gvkr.Group == "apps" && gvkr.Kind == "StatefulSet":
+		ss := &appsv1.StatefulSet{}
+		if err := e.client.Get(ctx, client.ObjectKey{Namespace: scaledObject.Namespace, Name: targetName}, ss); err != nil {
+			return 0, err
+		}
+		if ss.Spec.Replicas == nil {
+			return 0, nil
+		}
+		return *ss.Spec.Replicas, nil
+	default:
+		scale, err := e.scaleClient.Scales(scaledObject.Namespace).Get(ctx, gvkr.GroupResource(), targetName, metav1.GetOptions{})
+		if err != nil {
+			return 0, err
+		}
+		return scale.Spec.Replicas, nil
+	}
+}
+
+func (e *scaleExecutor) updateScaleForTarget(ctx context.Context, scaledObject *kedav1alpha1.ScaledObject, scale *autoscalingv1.Scale, targetName string, replicas int32) (int32, error) {
+	gvkr := scaledObject.Status.ScaleTargetGVKR
+	if scale == nil {
+		var err error
+		scale, err = e.scaleClient.Scales(scaledObject.Namespace).Get(ctx, gvkr.GroupResource(), targetName, metav1.GetOptions{})
+		if err != nil {
+			return -1, err
+		}
+	}
+	current := scale.Spec.Replicas
+	scale.Spec.Replicas = replicas
+	_, err := e.scaleClient.Scales(scaledObject.Namespace).Update(ctx, gvkr.GroupResource(), scale, metav1.UpdateOptions{})
+	return current, err
 }
 
 // getIdleOrMinimumReplicaCount returns true if the second value returned is from IdleReplicaCount

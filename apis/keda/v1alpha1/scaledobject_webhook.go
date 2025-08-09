@@ -164,6 +164,7 @@ func validateWorkload(so *ScaledObject, action string, dryRun bool) (admission.W
 		"verifyHpas":             verifyHpas,
 		"verifyReplicaCount":     verifyReplicaCount,
 		"verifyFallback":         verifyFallback,
+		"verifyScaleTargetRef":   verifyScaleTargetRef,
 	}
 
 	for functionName, function := range verifyFunctions {
@@ -188,6 +189,38 @@ func validateWorkload(so *ScaledObject, action string, dryRun bool) (admission.W
 
 	scaledobjectlog.V(1).Info(fmt.Sprintf("scaledobject %s is valid", so.Name))
 	return nil, nil
+}
+
+// verifyScaleTargetRef validates XOR(name,labelSelector) and MaxFanout bounds.
+func verifyScaleTargetRef(incomingSo *ScaledObject, action string, _ bool) error {
+	st := incomingSo.Spec.ScaleTargetRef
+	if st == nil {
+		return fmt.Errorf("spec.scaleTargetRef is required")
+	}
+	hasName := strings.TrimSpace(st.Name) != ""
+	hasSelector := st.LabelSelector != nil && (len(st.LabelSelector.MatchLabels) > 0 || len(st.LabelSelector.MatchExpressions) > 0)
+
+	if (hasName && hasSelector) || (!hasName && !hasSelector) {
+		err := fmt.Errorf("exactly one of spec.scaleTargetRef.name or spec.scaleTargetRef.labelSelector must be set")
+		scaledobjectlog.Error(err, "validation error")
+		metricscollector.RecordScaledObjectValidatingErrors(incomingSo.Namespace, action, "scale-target-xor")
+		return err
+	}
+
+	if hasSelector {
+		// Enforce maxFanout default when unspecified
+		var max int32 = 100
+		if incomingSo.Spec.ScaleTargetRef.MaxFanout != nil {
+			max = *incomingSo.Spec.ScaleTargetRef.MaxFanout
+		}
+		if max <= 0 {
+			err := fmt.Errorf("spec.scaleTargetRef.maxFanout must be > 0")
+			scaledobjectlog.Error(err, "validation error")
+			metricscollector.RecordScaledObjectValidatingErrors(incomingSo.Namespace, action, "scale-target-maxfanout")
+			return err
+		}
+	}
+	return nil
 }
 
 //nolint:unparam
@@ -235,6 +268,11 @@ func verifyTriggers(incomingObject interface{}, action string, _ bool) error {
 }
 
 func verifyHpas(incomingSo *ScaledObject, action string, _ bool) error {
+	// In fan-out mode (labelSelector), we cannot reliably pre-detect ownership collisions.
+	if incomingSo.Spec.ScaleTargetRef != nil && incomingSo.Spec.ScaleTargetRef.LabelSelector != nil &&
+		(len(incomingSo.Spec.ScaleTargetRef.LabelSelector.MatchLabels) > 0 || len(incomingSo.Spec.ScaleTargetRef.LabelSelector.MatchExpressions) > 0) {
+		return nil
+	}
 	hpaList := &autoscalingv2.HorizontalPodAutoscalerList{}
 	opt := &client.ListOptions{
 		Namespace: incomingSo.Namespace,
@@ -293,6 +331,9 @@ func verifyHpas(incomingSo *ScaledObject, action string, _ bool) error {
 }
 
 func verifyScaledObjects(incomingSo *ScaledObject, action string, _ bool) error {
+	// In fan-out mode (labelSelector), skip duplicate workload checks based on name.
+	hasSelector := incomingSo.Spec.ScaleTargetRef != nil && incomingSo.Spec.ScaleTargetRef.LabelSelector != nil &&
+		(len(incomingSo.Spec.ScaleTargetRef.LabelSelector.MatchLabels) > 0 || len(incomingSo.Spec.ScaleTargetRef.LabelSelector.MatchExpressions) > 0)
 	soList := &ScaledObjectList{}
 	opt := &client.ListOptions{
 		Namespace: incomingSo.Namespace,
@@ -322,7 +363,7 @@ func verifyScaledObjects(incomingSo *ScaledObject, action string, _ bool) error 
 			return err
 		}
 
-		if soGckr.GVKString() == incomingSoGckr.GVKString() &&
+		if !hasSelector && soGckr.GVKString() == incomingSoGckr.GVKString() &&
 			so.Spec.ScaleTargetRef.Name == incomingSo.Spec.ScaleTargetRef.Name {
 			err = fmt.Errorf("the workload '%s' of type '%s' is already managed by the ScaledObject '%s'", so.Spec.ScaleTargetRef.Name, incomingSoGckr.GVKString(), so.Name)
 			scaledobjectlog.Error(err, "validation error")
@@ -365,6 +406,11 @@ func getFromCacheOrDirect(ctx context.Context, key client.ObjectKey, obj client.
 
 func verifyCPUMemoryScalers(incomingSo *ScaledObject, action string, dryRun bool) error {
 	if dryRun {
+		return nil
+	}
+	// In fan-out mode (labelSelector), skip CPU/memory validations at admission.
+	if incomingSo.Spec.ScaleTargetRef != nil && incomingSo.Spec.ScaleTargetRef.LabelSelector != nil &&
+		(len(incomingSo.Spec.ScaleTargetRef.LabelSelector.MatchLabels) > 0 || len(incomingSo.Spec.ScaleTargetRef.LabelSelector.MatchExpressions) > 0) {
 		return nil
 	}
 

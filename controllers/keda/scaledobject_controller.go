@@ -63,6 +63,7 @@ import (
 // +kubebuilder:rbac:groups="",resources="serviceaccounts",verbs=list;watch
 // +kubebuilder:rbac:groups="*",resources="*",verbs=get
 // +kubebuilder:rbac:groups="apps",resources=deployments;statefulsets,verbs=list;watch
+// +kubebuilder:rbac:groups="argoproj.io",resources=rollouts,verbs=list;watch
 // +kubebuilder:rbac:groups="coordination.k8s.io",namespace=keda,resources=leases,verbs=get;list;watch;update;patch;create;delete
 // +kubebuilder:rbac:groups="",resources="limitranges",verbs=list;watch
 
@@ -255,9 +256,9 @@ func (r *ScaledObjectReconciler) reconcileScaledObject(ctx context.Context, logg
 		conditions.SetPausedCondition(metav1.ConditionFalse, "ScaledObjectUnpaused", "pause annotation removed for ScaledObject")
 	}
 
-	// Check scale target Name is specified
-	if scaledObject.Spec.ScaleTargetRef.Name == "" {
-		err := fmt.Errorf("ScaledObject.spec.scaleTargetRef.name is missing")
+	// Check scale target is specified either by name or labelSelector (fan-out)
+	if scaledObject.Spec.ScaleTargetRef == nil || (scaledObject.Spec.ScaleTargetRef.Name == "" && (scaledObject.Spec.ScaleTargetRef.LabelSelector == nil || (len(scaledObject.Spec.ScaleTargetRef.LabelSelector.MatchLabels) == 0 && len(scaledObject.Spec.ScaleTargetRef.LabelSelector.MatchExpressions) == 0))) {
+		err := fmt.Errorf("ScaledObject.spec.scaleTargetRef.name or scaleTargetRef.labelSelector is required")
 		return message.ScaleTargetErrMsg, err
 	}
 
@@ -288,7 +289,7 @@ func (r *ScaledObjectReconciler) reconcileScaledObject(ctx context.Context, logg
 		return "Cannot update ScaledObject status with triggers'types and authentications'types", err
 	}
 
-	// Create a new HPA or update existing one according to ScaledObject
+	// Create per-target HPAs (fan-out) or a single HPA according to ScaledObject
 	newHPACreated, err := r.ensureHPAForScaledObjectExists(ctx, logger, scaledObject, &gvkr)
 	if err != nil {
 		return "failed to ensure HPA is correctly created for ScaledObject", err
@@ -389,7 +390,7 @@ func (r *ScaledObjectReconciler) checkTargetResourceIsScalable(ctx context.Conte
 		scaledObject.Status.OriginalReplicaCount == nil ||
 		removePausedStatus
 
-	// check if we already know.
+		// check if we already know.
 	var scale *autoscalingv1.Scale
 	gr := gvkr.GroupResource()
 	_, isScalable := isScalableCache.Load(gr.String())
@@ -397,19 +398,34 @@ func (r *ScaledObjectReconciler) checkTargetResourceIsScalable(ctx context.Conte
 		// not cached, let's try to detect /scale subresource
 		// also rechecks when we need to update the status.
 		var errScale error
-		scale, errScale = (r.ScaleClient).Scales(scaledObject.Namespace).Get(ctx, gr, scaledObject.Spec.ScaleTargetRef.Name, metav1.GetOptions{})
+		// Determine a concrete target name to test /scale against
+		testName := scaledObject.Spec.ScaleTargetRef.Name
+		if testName == "" && scaledObject.Spec.ScaleTargetRef.LabelSelector != nil {
+			names, lerr := r.listFanoutTargets(ctx, scaledObject, &gvkr)
+			if lerr != nil {
+				logger.Error(lerr, "failed to list fan-out targets")
+				return gvkr, lerr
+			}
+			if len(names) == 0 {
+				logger.Error(fmt.Errorf("no targets matched selector"), message.ScaleTargetNotFoundMsg, "resource", gvkString)
+				r.EventEmitter.Emit(scaledObject, scaledObject.Namespace, corev1.EventTypeWarning, eventingv1alpha1.ScaledObjectFailedType, eventreason.ScaledObjectCheckFailed, message.ScaleTargetNotFoundMsg)
+				return gvkr, fmt.Errorf("no targets matched selector")
+			}
+			testName = names[0]
+		}
+		scale, errScale = (r.ScaleClient).Scales(scaledObject.Namespace).Get(ctx, gr, testName, metav1.GetOptions{})
 		if errScale != nil {
 			// not able to get /scale subresource -> let's check if the resource even exist in the cluster
 			unstruct := &unstructured.Unstructured{}
 			unstruct.SetGroupVersionKind(gvkr.GroupVersionKind())
-			if err := r.Client.Get(ctx, client.ObjectKey{Namespace: scaledObject.Namespace, Name: scaledObject.Spec.ScaleTargetRef.Name}, unstruct); err != nil {
+			if err := r.Client.Get(ctx, client.ObjectKey{Namespace: scaledObject.Namespace, Name: testName}, unstruct); err != nil {
 				// resource doesn't exist
-				logger.Error(err, message.ScaleTargetNotFoundMsg, "resource", gvkString, "name", scaledObject.Spec.ScaleTargetRef.Name)
+				logger.Error(err, message.ScaleTargetNotFoundMsg, "resource", gvkString, "name", testName)
 				r.EventEmitter.Emit(scaledObject, scaledObject.Namespace, corev1.EventTypeWarning, eventingv1alpha1.ScaledObjectFailedType, eventreason.ScaledObjectCheckFailed, message.ScaleTargetNotFoundMsg)
 				return gvkr, err
 			}
 			// resource exist but doesn't expose /scale subresource
-			logger.Error(errScale, message.ScaleTargetNoSubresourceMsg, "resource", gvkString, "name", scaledObject.Spec.ScaleTargetRef.Name)
+			logger.Error(errScale, message.ScaleTargetNoSubresourceMsg, "resource", gvkString, "name", testName)
 			r.EventEmitter.Emit(scaledObject, scaledObject.Namespace, corev1.EventTypeWarning, eventingv1alpha1.ScaledObjectFailedType, eventreason.ScaledObjectCheckFailed, message.ScaleTargetNoSubresourceMsg)
 			return gvkr, errScale
 		}
@@ -436,7 +452,7 @@ func (r *ScaledObjectReconciler) checkTargetResourceIsScalable(ctx context.Conte
 		if err := kedastatus.UpdateScaledObjectStatus(ctx, r.Client, logger, scaledObject, status); err != nil {
 			return gvkr, err
 		}
-		logger.Info("Detected resource targeted for scaling", "resource", gvkString, "name", scaledObject.Spec.ScaleTargetRef.Name)
+		logger.Info("Detected resource targeted for scaling", "resource", gvkString)
 	}
 
 	return gvkr, nil
@@ -444,6 +460,12 @@ func (r *ScaledObjectReconciler) checkTargetResourceIsScalable(ctx context.Conte
 
 // ensureHPAForScaledObjectExists ensures that in cluster exist up-to-date HPA for specified ScaledObject, returns true if a new HPA was created
 func (r *ScaledObjectReconciler) ensureHPAForScaledObjectExists(ctx context.Context, logger logr.Logger, scaledObject *kedav1alpha1.ScaledObject, gvkr *kedav1alpha1.GroupVersionKindResource) (bool, error) {
+	// Fan-out mode: labelSelector present
+	if scaledObject.Spec.ScaleTargetRef != nil && scaledObject.Spec.ScaleTargetRef.LabelSelector != nil &&
+		(len(scaledObject.Spec.ScaleTargetRef.LabelSelector.MatchLabels) > 0 || len(scaledObject.Spec.ScaleTargetRef.LabelSelector.MatchExpressions) > 0) {
+		return r.ensureFanoutHPAs(ctx, logger, scaledObject, gvkr)
+	}
+
 	hpaName := getHPANameOnEnsure(scaledObject)
 	foundHpa := &autoscalingv2.HorizontalPodAutoscaler{}
 	// Check if HPA for this ScaledObject already exists
