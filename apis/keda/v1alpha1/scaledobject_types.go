@@ -158,6 +158,14 @@ type ScaleTarget struct {
 	Kind string `json:"kind,omitempty"`
 	// +optional
 	EnvSourceContainerName string `json:"envSourceContainerName,omitempty"`
+	// +optional
+	// labelSelector enables fan-out scaling to multiple targets matching the selector in the same namespace.
+	// When set, KEDA will reconcile one HPA per matched target. Exactly one of name or labelSelector must be set.
+	LabelSelector *metav1.LabelSelector `json:"labelSelector,omitempty"`
+	// +optional
+	// +kubebuilder:default=100
+	// maxFanout caps the number of matched targets to prevent unintended large-scale changes.
+	MaxFanout *int32 `json:"maxFanout,omitempty"`
 }
 
 // +k8s:openapi-gen=true

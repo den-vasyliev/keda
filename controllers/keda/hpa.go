@@ -18,6 +18,7 @@ package keda
 
 import (
 	"context"
+	"crypto/sha1"
 	"fmt"
 	"sort"
 	"strconv"
@@ -25,10 +26,15 @@ import (
 	"unicode"
 
 	"github.com/go-logr/logr"
+	appsv1 "k8s.io/api/apps/v1"
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	kedav1alpha1 "github.com/kedacore/keda/v2/apis/keda/v1alpha1"
@@ -361,4 +367,196 @@ func getHPAName(scaledObject *kedav1alpha1.ScaledObject) string {
 
 func getDefaultHpaName(scaledObject *kedav1alpha1.ScaledObject) string {
 	return fmt.Sprintf("keda-hpa-%s", scaledObject.Name)
+}
+
+// ensureFanoutHPAs ensures one HPA per matched target (labelSelector fan-out mode)
+func (r *ScaledObjectReconciler) ensureFanoutHPAs(ctx context.Context, logger logr.Logger, scaledObject *kedav1alpha1.ScaledObject, gvkr *kedav1alpha1.GroupVersionKindResource) (bool, error) {
+	// Resolve target names
+	targetNames, err := r.listFanoutTargets(ctx, scaledObject, gvkr)
+	if err != nil {
+		return false, err
+	}
+	if len(targetNames) == 0 {
+		return false, fmt.Errorf("no targets matched labelSelector")
+	}
+
+	// Build desired map targetName->hpaName
+	desired := make(map[string]string, len(targetNames))
+	for _, tn := range targetNames {
+		desired[tn] = getFanoutHPAName(scaledObject, tn)
+	}
+
+	// Create or update desired HPAs
+	anyCreated := false
+	for targetName, hpaName := range desired {
+		found := &autoscalingv2.HorizontalPodAutoscaler{}
+		err := r.Client.Get(ctx, client.ObjectKey{Namespace: scaledObject.Namespace, Name: hpaName}, found)
+		if err != nil {
+			// Create
+			logger.Info("Creating fan-out HPA", "target", targetName, "HPA.Name", hpaName)
+			hpa, err2 := r.newHPAForTarget(ctx, logger, scaledObject, gvkr, targetName, hpaName)
+			if err2 != nil {
+				return anyCreated, err2
+			}
+			if err2 = r.Client.Create(ctx, hpa); err2 != nil {
+				return anyCreated, err2
+			}
+			anyCreated = true
+			continue
+		}
+		// Update if spec/labels/annotations differ
+		hpaDesired, err := r.newHPAForTarget(ctx, logger, scaledObject, gvkr, targetName, hpaName)
+		if err != nil {
+			return anyCreated, err
+		}
+		if len(hpaDesired.Spec.Metrics) != len(found.Spec.Metrics) || !equality.Semantic.DeepDerivative(hpaDesired.Spec, found.Spec) ||
+			!equality.Semantic.DeepDerivative(hpaDesired.ObjectMeta.Labels, found.ObjectMeta.Labels) ||
+			(hpaDesired.ObjectMeta.Annotations == nil && found.ObjectMeta.Annotations != nil) ||
+			!equality.Semantic.DeepDerivative(hpaDesired.ObjectMeta.Annotations, found.ObjectMeta.Annotations) {
+			// Overwrite in-place and update
+			found.Spec = hpaDesired.Spec
+			found.ObjectMeta.Labels = hpaDesired.ObjectMeta.Labels
+			found.ObjectMeta.Annotations = hpaDesired.ObjectMeta.Annotations
+			if err := r.Client.Update(ctx, found); err != nil {
+				return anyCreated, err
+			}
+			logger.Info("Updated fan-out HPA", "HPA.Name", hpaName)
+		}
+	}
+
+	// Prune obsolete HPAs
+	hpaList := &autoscalingv2.HorizontalPodAutoscalerList{}
+	if err := r.Client.List(ctx, hpaList, &client.ListOptions{Namespace: scaledObject.Namespace, LabelSelector: labels.SelectorFromSet(labels.Set{
+		"app.kubernetes.io/part-of": scaledObject.Name,
+		"keda.sh/fanout":            "true",
+	})}); err != nil {
+		return anyCreated, err
+	}
+	for _, h := range hpaList.Items {
+		// Ensure ownership
+		owned := false
+		for _, ow := range h.OwnerReferences {
+			if ow.UID == scaledObject.UID {
+				owned = true
+				break
+			}
+		}
+		if !owned {
+			continue
+		}
+		tn := h.Labels["keda.sh/target-name"]
+		if _, ok := desired[tn]; !ok {
+			logger.Info("Deleting obsolete fan-out HPA", "HPA.Name", h.Name)
+			_ = r.Client.Delete(ctx, &h)
+		}
+	}
+
+	return anyCreated, nil
+}
+
+func (r *ScaledObjectReconciler) listFanoutTargets(ctx context.Context, scaledObject *kedav1alpha1.ScaledObject, gvkr *kedav1alpha1.GroupVersionKindResource) ([]string, error) {
+	st := scaledObject.Spec.ScaleTargetRef
+	// Build selector
+	sel := labels.Everything()
+	if st.LabelSelector != nil {
+		s, err := metav1.LabelSelectorAsSelector(st.LabelSelector)
+		if err != nil {
+			return nil, err
+		}
+		sel = s
+	}
+	limit := int32(100)
+	if st.MaxFanout != nil && *st.MaxFanout > 0 {
+		limit = *st.MaxFanout
+	}
+
+	names := make([]string, 0)
+	switch gvkr.Group + "/" + gvkr.Kind {
+	case "apps/Deployment":
+		list := &appsv1.DeploymentList{}
+		if err := r.Client.List(ctx, list, &client.ListOptions{Namespace: scaledObject.Namespace, LabelSelector: sel}); err != nil {
+			return nil, err
+		}
+		for _, item := range list.Items {
+			names = append(names, item.Name)
+			if int32(len(names)) >= limit {
+				break
+			}
+		}
+	case "apps/StatefulSet":
+		list := &appsv1.StatefulSetList{}
+		if err := r.Client.List(ctx, list, &client.ListOptions{Namespace: scaledObject.Namespace, LabelSelector: sel}); err != nil {
+			return nil, err
+		}
+		for _, item := range list.Items {
+			names = append(names, item.Name)
+			if int32(len(names)) >= limit {
+				break
+			}
+		}
+	default:
+		// Unstructured list (e.g., Argo Rollouts)
+		ul := &unstructured.UnstructuredList{}
+		ul.SetGroupVersionKind(schema.GroupVersionKind{Group: gvkr.Group, Version: gvkr.Version, Kind: gvkr.Kind + "List"})
+		if err := r.Client.List(ctx, ul, &client.ListOptions{Namespace: scaledObject.Namespace, LabelSelector: sel}); err != nil {
+			return nil, err
+		}
+		for _, item := range ul.Items {
+			names = append(names, item.GetName())
+			if int32(len(names)) >= limit {
+				break
+			}
+		}
+	}
+
+	if len(names) > int(limit) {
+		names = names[:limit]
+	}
+	return names, nil
+}
+
+func getFanoutHPAName(so *kedav1alpha1.ScaledObject, targetName string) string {
+	base := fmt.Sprintf("%s-%s", getDefaultHpaName(so), targetName)
+	if len(base) <= 63 && dns1123Compliant(base) {
+		return base
+	}
+	// fallback to hash suffix
+	h := sha1.Sum([]byte(targetName))
+	suffix := fmt.Sprintf("%x", h)[:8]
+	prefix := fmt.Sprintf("%s-", getDefaultHpaName(so))
+	// trim prefix to fit
+	maxPrefixLen := 63 - len(suffix) - 1
+	if len(prefix) > maxPrefixLen {
+		prefix = prefix[:maxPrefixLen]
+		prefix = strings.TrimRightFunc(prefix, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsNumber(r) })
+	}
+	return fmt.Sprintf("%s%s", prefix, suffix)
+}
+
+func dns1123Compliant(s string) bool {
+	if len(s) == 0 || len(s) > 63 {
+		return false
+	}
+	for _, r := range s {
+		if (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '-' && r != '.' {
+			return false
+		}
+	}
+	return true
+}
+
+// newHPAForTarget builds an HPA for a specific targetName in fan-out mode
+func (r *ScaledObjectReconciler) newHPAForTarget(ctx context.Context, logger logr.Logger, scaledObject *kedav1alpha1.ScaledObject, gvkr *kedav1alpha1.GroupVersionKindResource, targetName, hpaName string) (*autoscalingv2.HorizontalPodAutoscaler, error) {
+	hpa, err := r.newHPAForScaledObject(ctx, logger, scaledObject, gvkr)
+	if err != nil {
+		return nil, err
+	}
+	hpa.Spec.ScaleTargetRef.Name = targetName
+	hpa.ObjectMeta.Name = hpaName
+	if hpa.ObjectMeta.Labels == nil {
+		hpa.ObjectMeta.Labels = map[string]string{}
+	}
+	hpa.ObjectMeta.Labels["keda.sh/fanout"] = "true"
+	hpa.ObjectMeta.Labels["keda.sh/target-name"] = targetName
+	return hpa, nil
 }
